@@ -14,7 +14,7 @@ int main(void)
     /* 3. 状态机初始化 */
     BeepState_Init();
 
-    /* 4. 主循环：不停跑状态机，蜂鸣器响 500ms / 停 500ms 交替 */
+    /* 4. 主循环：不停跑状态机，蜂鸣器发 SOS（短短短 长长长 短短短） */
     while (1)
     {
         BeepState_Run();
