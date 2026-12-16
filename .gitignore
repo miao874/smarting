@@ -1,0 +1,21 @@
+# Keil 编译输出（本地生成，不入库）
+Output/
+Listing/
+*.o
+*.crf
+*.d
+*.axf
+*.hex
+*.htm
+*.lnp
+*.sct
+*.dep
+*.lst
+*.map
+
+# Keil 调试配置（本地生成）
+Project/**/DebugConfig/
+
+# 临时文件
+*.tmp
+Thumbs.db

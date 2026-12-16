@@ -1,106 +1,61 @@
 /*============================================================================
- * main.c —— 七色流水灯 + K1/K2 外部中断 + USART1 串行回显（整合版）
- * 野火指南者 STM32F103VET6，标准外设库
+ * main.c —— DHT11 温湿度采集 + USART1 串口打印（对应截图效果）
  *
- * 硬件连接（保持与原来一致，不用改接线）：
- *   RGB LED（共阳，低电平点亮）: R=PB5, G=PB0, B=PB1
- *   蜂鸣器 BEEP : PA8，高电平响
- *   K1 : PA0，外部下拉，按下 = 高电平 -> EXTI0
- *   K2 : PC13，外部下拉，按下 = 高电平 -> EXTI13
- *   USART1 : PA9(TX) / PA10(RX)，115200-8-N-1，USB 转串口
+ * 功能：每 2 秒读取一次 DHT11，通过串口按如下格式输出（与截图一致）：
+ *           Temp:29C Humi:16%
  *
- * 模块化说明（回应老师"别把中断函数全塞进一个文件"的建议）：
- *   按键 EXTI 初始化 + 两个中断函数 + 非阻塞消抖 -> key.c / key.h
- *   USART 初始化 + 接收中断 + 回显             -> usart.c / usart.h
- *   1ms 时基                                    -> Delay.c
- *   main.c 只负责外设初始化和主循环的业务逻辑。
+ * 硬件连接：
+ *   DHT11 DATA(橙) -> PC4（见 dht11.h 的宏，可改）
+ *         GND (灰) -> GND
+ *         VCC (红) -> 3V3（DATA 与 VCC 间需 4.7k 上拉，模块通常自带）
+ *   串口 TX=PA9 / RX=PA10，115200-8-N-1
+ *
+ * 说明：DHT11 规格要求两次通信间隔 >= 2s，故打印周期为 2s。
+ *       上一版七色灯+按键+echo 已备份为 main_rgb_key_echo_backup.c。
  *==========================================================================*/
 #include "stm32f10x.h"
+#include <stdio.h>
 #include "Delay.h"
-#include "bsp_rgb_led.h"
-#include "bsp_beep.h"
-#include "key.h"
 #include "usart.h"
+#include "dht11.h"
 
-/* 每种颜色点亮时间，单位 ms */
-#define RGB_LED_DELAY_MS   500u
-
-/* 七色显示函数表：红绿蓝黄青品红白 */
-typedef void (*ColorSetFunc)(void);
-
-static const ColorSetFunc s_color_funcs[7] = {
-    RGB_LED_RedOn,
-    RGB_LED_GreenOn,
-    RGB_LED_BlueOn,
-    RGB_LED_YellowOn,
-    RGB_LED_CyanOn,
-    RGB_LED_MagentaOn,
-    RGB_LED_WhiteOn
-};
+#define DHT11_SAMPLE_MS   2000u      /* 采样周期：DHT11 要求至少 2s */
 
 int main(void)
 {
-    uint8_t  color_index = 0;
-    uint8_t  led_on  = 1;              /* 1=七色循环显示，0=熄灭（K1 翻转） */
-    uint8_t  beep_on = 0;              /* 1=响，0=停（K2 翻转） */
-    uint32_t color_tick;
+    DHT11_Data_t data;
+    uint32_t sample_tick;
+    uint8_t ret;
+    char msg[64];
+    int temp;
 
-    /* 中断优先级分组：2 位抢占 + 2 位子优先级（按键抢占 1，串口抢占 2） */
+    /* 中断优先级分组（串口中断用） */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
 
-    /* 外设初始化 */
-    Delay_Init();                      /* SysTick 1ms 时基，供消抖和换色计时 */
-    RGB_LED_Init();
-    BEEP_Init();
-    KEY_Init();                        /* K1/K2 EXTI 中断（key.c） */
-    USART_Init_Config();               /* USART1 115200 + RXNE 中断回显（usart.c） */
+    Delay_Init();          /* SysTick 1ms 时基 */
+    USART_Init_Config();   /* USART1 115200 + 接收中断回显 */
+    DHT11_Init();          /* DHT11 数据线初始化 */
 
-    /* 上电开场白，串口助手可直接看到 */
-    USART_SendString("=== STM32F103 RGB + EXTI KEY + USART ECHO ===\r\n");
-    USART_SendString("115200-8-N-1. Type a char, MCU echoes it back.\r\n");
-    USART_SendString("K1 toggles LED, K2 toggles BEEP.\r\n");
+    USART_SendString("=== DHT11 Temp & Humi (2s interval) ===\r\n");
 
-    color_tick = Delay_GetTick();
+    /* 以首个 tick 为基准，先等 2s 让 DHT11 越过上电初始化稳定期 */
+    sample_tick = Delay_GetTick();
 
     while (1)
     {
-        /* 1. 按键消抖确认（key.c，非阻塞，内部只做电平检查） */
-        KEY_Process();
+        if ((Delay_GetTick() - sample_tick) >= DHT11_SAMPLE_MS) {
+            sample_tick = Delay_GetTick();
 
-        /* 2. K1：翻转 LED 总开关 */
-        if (KEY1_GetPressEvent()) {
-            led_on = !led_on;
-            if (led_on) {
-                color_tick = Delay_GetTick();
-                s_color_funcs[color_index]();   /* 立刻亮当前色，不等 500ms */
+            ret = DHT11_Read(&data);
+            if (ret == 0) {
+                /* 温度符号：DHT11 温度低 8 位最高位为 1 表示负温度 */
+                temp = data.sign ? -(int)data.temp_int : (int)data.temp_int;
+                sprintf(msg, "Temp:%dC Humi:%d%%\r\n", temp, data.humi_int);
             } else {
-                RGB_LED_Off();
+                /* 读失败时给出提示，便于排查接线/上拉电阻 */
+                sprintf(msg, "DHT11 read error:%d\r\n", ret);
             }
+            USART_SendString(msg);
         }
-
-        /* 3. K2：翻转蜂鸣器 */
-        if (KEY2_GetPressEvent()) {
-            beep_on = !beep_on;
-            if (beep_on) {
-                BEEP_ON();
-            } else {
-                BEEP_OFF();
-            }
-        }
-
-        /* 4. 非阻塞 500ms 换色：用 SysTick 的 1ms 节拍比较，不空转 */
-        if (led_on && ((Delay_GetTick() - color_tick) >= RGB_LED_DELAY_MS)) {
-            color_tick = Delay_GetTick();
-            color_index++;
-            if (color_index > 6) {
-                color_index = 0;
-            }
-        }
-
-        if (led_on) {
-            s_color_funcs[color_index]();
-        }
-
-        /* 串行 echo 完全由 usart.c 的 USART1_IRQHandler 完成，主循环无需干预 */
     }
 }
