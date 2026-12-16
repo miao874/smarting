@@ -11,12 +11,17 @@ void Delay_Init(void)
 }
 
 /* SysTick 中断服务函数
-   注意：若工程 stm32f10x_it.c 里已有空的 SysTick_Handler，请删掉那个，
-   否则会与本函数重名冲突 */
+   ------------------------------------------------------------------
+   引入 FreeRTOS 后，SysTick 由内核通过 xPortSysTickHandler 接管
+   （FreeRTOSConfig.h 里映射到 SysTick_Handler）。为避免重复定义，
+   当工程定义了 USE_FREERTOS 宏时，本函数不参与编译。
+   老的非 RTOS 工程（未定义 USE_FREERTOS）仍使用本函数。 */
+#if !defined(USE_FREERTOS)
 void SysTick_Handler(void)
 {
     s_tick++;
 }
+#endif
 
 uint32_t Delay_GetTick(void)
 {

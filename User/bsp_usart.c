@@ -1,19 +1,38 @@
 /*============================================================================
- * USART1 RXNE 中断接收 + 回显
+ * USART1 RXNE 中断接收 —— 兼容裸机 / FreeRTOS 两种模式
  * 野火指南者 STM32F103ZE，PA9(TX)/PA10(RX)，115200-8-N-1
- * 收到字符立刻原样发回；收到回车(0x0D)补一个换行和 "> " 提示符
+ *
+ * 裸机模式（未定义 USE_FREERTOS）：收到字符立刻原样回显（原有功能完整保留）
+ * FreeRTOS 模式（定义 USE_FREERTOS）：ISR 只把收到的字符写入队列
+ *   g_uart_rx_queue，回显由 task_uart 任务完成，
+ *   体现「中断只搬运数据、任务做处理」的 RTOS 设计思想。
  *==========================================================================*/
 #include "bsp_usart.h"
+
+#if defined(USE_FREERTOS)
+#include "FreeRTOS.h"
+#include "queue.h"
+#include "task_uart.h"       /* extern QueueHandle_t g_uart_rx_queue */
+#endif
 
 static void NVIC_Configuration(void)
 {
     NVIC_InitTypeDef NVIC_InitStructure;
 
+#if defined(USE_FREERTOS)
+    /* FreeRTOS Cortex-M3 要求优先级分组 4（全部 4 位作抢占优先级）。
+       外设中断优先级必须 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)
+       才能在 ISR 里安全调用 FreeRTOS 的 ...FromISR API。 */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
+    NVIC_InitStructure.NVIC_IRQChannel                   = DEBUG_USART_IRQ;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 5;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 0;
+#else
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
-
     NVIC_InitStructure.NVIC_IRQChannel                   = DEBUG_USART_IRQ;
     NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
     NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 1;
+#endif
     NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&NVIC_InitStructure);
 }
@@ -68,17 +87,28 @@ void Usart_SendString(USART_TypeDef* pUSARTx, char *str)
     while (USART_GetFlagStatus(pUSARTx, USART_FLAG_TC) == RESET);
 }
 
-/* 接收中断：读走 DR 即清 RXNE 标志，然后原样回显 */
+/* 接收中断 */
 void DEBUG_USART_IRQHandler(void)
 {
-    uint8_t ucTemp;
+#if defined(USE_FREERTOS)
+    uint8_t ch;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
+    if (USART_GetITStatus(DEBUG_USARTx, USART_IT_RXNE) != RESET) {
+        ch = (uint8_t)USART_ReceiveData(DEBUG_USARTx);   /* 读 DR 即清 RXNE */
+        if (g_uart_rx_queue != NULL) {
+            xQueueSendFromISR(g_uart_rx_queue, &ch, &xHigherPriorityTaskWoken);
+        }
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+#else
+    uint8_t ucTemp;
     if (USART_GetITStatus(DEBUG_USARTx, USART_IT_RXNE) != RESET) {
         ucTemp = USART_ReceiveData(DEBUG_USARTx);
         Usart_SendByte(DEBUG_USARTx, ucTemp);
-
         if (ucTemp == '\r') {
             Usart_SendString(DEBUG_USARTx, "\n> ");
         }
     }
+#endif
 }

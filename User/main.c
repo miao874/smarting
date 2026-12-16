@@ -1,71 +1,70 @@
+/*============================================================================
+ * main.c —— FreeRTOS 五任务整合版
+ * 野火指南者 STM32F103ZE，FreeRTOS Kernel V10.5.1
+ *
+ * 5 个功能模块各自封装成独立任务，由 FreeRTOS 统一创建和调度：
+ *   1. vTaskLED    —— RGB 七色灯循环（K1 可暂停/继续）
+ *   2. vTaskBeep   —— 蜂鸣器 SOS 节奏
+ *   3. vTaskKey    —— K1/K2 按键扫描 + 非阻塞消抖
+ *   4. vTaskUart   —— 串口 echo（ISR 收字符入队，任务出队回显）
+ *   5. vTaskDHT11  —— 每 2s 采集温湿度并串口打印
+ *
+ * main 里不再有任何 while(1) 轮询——初始化完成后启动调度器，
+ * 之后 CPU 交给 FreeRTOS 调度。
+ *==========================================================================*/
 #include "stm32f10x.h"
+#include "FreeRTOS.h"
+#include "task.h"
+
 #include "bsp_rgb_led.h"
 #include "bsp_beep.h"
 #include "bsp_key.h"
+#include "bsp_usart.h"
 
-/* 每种颜色点亮时间，单位 ms（用软件循环计时，不使用任何定时器/中断） */
-#define RGB_LED_DELAY_MS   500u
+#include "task_led.h"
+#include "task_beep.h"
+#include "task_key.h"
+#include "task_uart.h"
+#include "task_dht11.h"
 
-/* 软件节拍：while 每轮短延时约 1ms，累计到 500 即换色 */
-#define LOOP_TICK_MS       1u
+/* 任务栈深度（单位：word，Cortex-M3 每 word 4 字节） */
+#define STACK_LED       128
+#define STACK_BEEP      128
+#define STACK_KEY       128
+#define STACK_UART      128
+#define STACK_DHT11     256    /* sprintf 需要较大栈 */
+
+/* 任务优先级：数值越大优先级越高 */
+#define PRIO_LED        2
+#define PRIO_BEEP       2
+#define PRIO_KEY        3
+#define PRIO_UART       3
+#define PRIO_DHT11      2
 
 int main(void)
 {
-    uint16_t tick = 0;                 /* 软件节拍计数 */
-    uint8_t  color_index = 0;          /* 当前颜色序号 0~6 */
-    uint8_t  led_on  = 1;              /* LED 总开关：1=七色循环显示，0=熄灭（K1 翻转） */
-    uint8_t  beep_on = 0;              /* 蜂鸣器状态：1=响，0=停（K2 翻转） */
-
-    /* 1. 外设初始化（不使用 SysTick/定时器，去掉 Delay_Init） */
+    /* ---------- 1. 外设初始化 ---------- */
     RGB_LED_Init();
     BEEP_Init();
     KEY_Init();
+    UART_QueueCreate();     /* 串口队列必须在开中断前建立 */
+    USART_Config();         /* PA9/PA10, 115200, RXNE 中断 */
 
-    while (1)
-    {
-        /* 2. 主循环轮询按键：仅在按下沿翻转状态，按住不连跳 */
-        if (KEY1_PressEdge()) {
-            led_on = !led_on;          /* K1：LED 亮/灭翻转 */
-            if (!led_on) {
-                RGB_LED_Off();         /* 熄灭：立即全灭 */
-            }
-            /* 点亮时不在此直接设色，交给下面的七色循环继续显示 */
-        }
+    Usart_SendString(DEBUG_USARTx,
+                     "FreeRTOS 5 tasks: LED/BEEP/KEY/UART/DHT11\r\n");
+    Usart_SendString(DEBUG_USARTx, "> ");
 
-        if (KEY2_PressEdge()) {
-            beep_on = !beep_on;        /* K2：蜂鸣器响/停翻转 */
-            if (beep_on) {
-                BEEP_ON();
-            } else {
-                BEEP_OFF();
-            }
-        }
+    /* ---------- 2. 统一创建 5 个子任务 ---------- */
+    xTaskCreate(vTaskLED,   "LED",   STACK_LED,   NULL, PRIO_LED,   &g_led_task_handle);
+    xTaskCreate(vTaskBeep,  "BEEP",  STACK_BEEP,  NULL, PRIO_BEEP,  NULL);
+    xTaskCreate(vTaskKey,   "KEY",   STACK_KEY,   NULL, PRIO_KEY,   NULL);
+    xTaskCreate(vTaskUart,  "UART",  STACK_UART,  NULL, PRIO_UART,  NULL);
+    xTaskCreate(vTaskDHT11, "DHT11", STACK_DHT11, NULL, PRIO_DHT11, NULL);
 
-        /* 3. 七色交替闪烁：软件计时，每 500ms 切换一种颜色
-           红 -> 绿 -> 蓝 -> 黄 -> 青 -> 品红 -> 白，顺序与原来一致 */
-        if (++tick >= (RGB_LED_DELAY_MS / LOOP_TICK_MS)) {
-            tick = 0;
-            color_index++;
-            if (color_index > 6) {
-                color_index = 0;
-            }
-        }
+    /* ---------- 3. 启动调度器：此后 main 不再写轮询 ---------- */
+    vTaskStartScheduler();
 
-        /* 4. LED 总开关打开时输出当前颜色；熄灭时保持全灭 */
-        if (led_on) {
-            switch (color_index) {
-                case 0: RGB_LED_RedOn();     break;  /* 红 */
-                case 1: RGB_LED_GreenOn();   break;  /* 绿 */
-                case 2: RGB_LED_BlueOn();    break;  /* 蓝 */
-                case 3: RGB_LED_YellowOn();  break;  /* 黄 = 红+绿 */
-                case 4: RGB_LED_CyanOn();    break;  /* 青 = 绿+蓝 */
-                case 5: RGB_LED_MagentaOn(); break;  /* 品红 = 红+蓝 */
-                case 6: RGB_LED_WhiteOn();   break;  /* 白 = 红+绿+蓝 */
-                default: break;
-            }
-        }
-
-        /* 5. 软件短延时（约 1ms），不使用定时器/中断 */
-        KEY_SoftDelay_ms(LOOP_TICK_MS);
+    /* 正常不会执行到这里；只有堆内存不足导致调度器启动失败才会落入 */
+    for (;;) {
     }
 }
